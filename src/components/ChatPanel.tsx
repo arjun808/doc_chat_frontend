@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
-import { streamAnswer } from '../api'
-import type { ChatMessage, Source } from '../types'
+import { askQuestion } from '../api'
+import type { ChatMessage } from '../types'
 import { MessageBubble } from './MessageBubble'
+
+const MAX_QUESTION_LENGTH = 2000
 
 interface ChatPanelProps {
   docId: string
@@ -14,24 +16,11 @@ function createId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
 }
 
-function isSource(value: unknown): value is Source {
-  if (typeof value !== 'object' || value === null) return false
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.filename === 'string' &&
-    (typeof record.page === 'number' || record.page === null) &&
-    typeof record.snippet === 'string'
-  )
-}
-
-function isSourceArray(value: unknown): value is Source[] {
-  return Array.isArray(value) && value.every(isSource)
-}
-
 export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [threadId, setThreadId] = useState(() => crypto.randomUUID())
   const [input, setInput] = useState('')
-  const [isStreaming, setIsStreaming] = useState(false)
+  const [isLoading, setIsLoading] = useState(false)
   const abortControllerRef = useRef<AbortController | null>(null)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -54,13 +43,14 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
 
   async function sendQuestion() {
     const question = input.trim()
-    if (!question || isStreaming) return
+    if (!question || isLoading) return
 
+    const clippedQuestion = question.slice(0, MAX_QUESTION_LENGTH)
     const effectiveDocId = searchAll ? null : docId.trim() || null
     const userMessage: ChatMessage = {
       id: createId(),
       role: 'user',
-      content: question,
+      content: clippedQuestion,
     }
     const assistantId = createId()
     const assistantMessage: ChatMessage = {
@@ -73,54 +63,26 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
     const controller = new AbortController()
     abortControllerRef.current = controller
     const startedAt = performance.now()
-    let ttftMs: number | undefined
 
     setInput('')
-    setIsStreaming(true)
+    setIsLoading(true)
     setMessages((prev) => [...prev, userMessage, assistantMessage])
 
     try {
-      for await (const event of streamAnswer({
-        question,
+      const response = await askQuestion({
+        question: clippedQuestion,
         doc_id: effectiveDocId,
         top_k: topK,
+        thread_id: threadId,
         signal: controller.signal,
-      })) {
-        if (event.event === 'sources') {
-          if (isSourceArray(event.data)) {
-            const sources = event.data
-            updateAssistant(assistantId, (msg) => ({ ...msg, sources }))
-          }
-        } else if (event.event === 'token') {
-          const token = typeof event.data === 'string' ? event.data : String(event.data ?? '')
-          if (ttftMs === undefined && token.length > 0) {
-            ttftMs = performance.now() - startedAt
-          }
-          const currentTtft = ttftMs
-          updateAssistant(assistantId, (msg) => ({
-            ...msg,
-            content: msg.content + token,
-            ttftMs: msg.ttftMs ?? currentTtft,
-          }))
-        } else if (event.event === 'error') {
-          const errorText =
-            typeof event.data === 'string'
-              ? event.data
-              : 'An error occurred while generating the answer.'
-          updateAssistant(assistantId, (msg) => ({
-            ...msg,
-            error: errorText,
-          }))
-        } else if (event.event === 'done') {
-          break
-        }
-      }
+      })
 
       const totalMs = performance.now() - startedAt
       updateAssistant(assistantId, (msg) => ({
         ...msg,
+        content: response.answer,
+        sources: response.sources,
         streaming: false,
-        ttftMs: msg.ttftMs ?? ttftMs,
         totalMs,
       }))
     } catch (err) {
@@ -129,24 +91,22 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
         updateAssistant(assistantId, (msg) => ({
           ...msg,
           streaming: false,
-          ttftMs: msg.ttftMs ?? ttftMs,
           totalMs,
-          error: msg.content ? undefined : 'Generation stopped.',
+          error: 'Request cancelled.',
         }))
       } else {
         const message =
-          err instanceof Error ? err.message : 'Failed to stream answer.'
+          err instanceof Error ? err.message : 'Failed to get an answer.'
         updateAssistant(assistantId, (msg) => ({
           ...msg,
           streaming: false,
-          ttftMs: msg.ttftMs ?? ttftMs,
           totalMs,
           error: message,
         }))
       }
     } finally {
       abortControllerRef.current = null
-      setIsStreaming(false)
+      setIsLoading(false)
     }
   }
 
@@ -157,8 +117,9 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
   function handleClear() {
     abortControllerRef.current?.abort()
     abortControllerRef.current = null
-    setIsStreaming(false)
+    setIsLoading(false)
     setMessages([])
+    setThreadId(crypto.randomUUID())
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -189,7 +150,7 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
           type="button"
           className="btn btn-ghost"
           onClick={handleClear}
-          disabled={messages.length === 0 && !isStreaming}
+          disabled={messages.length === 0 && !isLoading}
         >
           Clear chat
         </button>
@@ -200,8 +161,8 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
           <div className="empty-chat">
             <h2>Ask a question about your documents</h2>
             <p>
-              Upload a PDF, TXT, or DOCX file in the sidebar, then ask anything
-              below. Answers stream in real time with source snippets.
+              Upload a PDF file in the sidebar, then ask anything below. Answers
+              include source snippets from your indexed documents.
             </p>
           </div>
         ) : (
@@ -220,12 +181,13 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
+          maxLength={MAX_QUESTION_LENGTH}
           placeholder="Ask a question… (Enter to send, Shift+Enter for new line)"
           rows={2}
           aria-label="Question input"
         />
         <div className="composer-actions">
-          {isStreaming ? (
+          {isLoading ? (
             <button
               type="button"
               className="btn btn-danger"
@@ -237,7 +199,7 @@ export function ChatPanel({ docId, searchAll, topK }: ChatPanelProps) {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={!input.trim() || isStreaming}
+              disabled={!input.trim() || isLoading}
             >
               Send
             </button>

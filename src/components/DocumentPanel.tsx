@@ -4,8 +4,8 @@ import { uploadDocument } from '../api'
 import type { UploadResult } from '../types'
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
-const ALLOWED_EXTENSIONS = ['.pdf', '.txt', '.docx'] as const
-const ACCEPT_ATTR = ALLOWED_EXTENSIONS.join(',')
+const ALLOWED_EXTENSIONS = ['.pdf'] as const
+const ACCEPT_ATTR = '.pdf,application/pdf'
 
 interface DocumentPanelProps {
   docId: string
@@ -51,7 +51,7 @@ export function DocumentPanel({
     setLastUpload(null)
 
     if (!isAllowedFile(file)) {
-      setUploadError('Unsupported file type. Please upload a .pdf, .txt, or .docx file.')
+      setUploadError('Unsupported file type. Please upload a .pdf file.')
       return
     }
 
@@ -157,8 +157,8 @@ export function DocumentPanel({
             </div>
           ) : (
             <div className="dropzone-content">
-              <p className="dropzone-text">Drag &amp; drop a file here</p>
-              <p className="dropzone-hint">.pdf, .txt, .docx · Max 10 MB</p>
+              <p className="dropzone-text">Drag &amp; drop a PDF here</p>
+              <p className="dropzone-hint">.pdf only · Max 10 MB</p>
               <button
                 type="button"
                 className="btn btn-secondary"

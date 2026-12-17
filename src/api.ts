@@ -1,22 +1,50 @@
-import type { UploadResult } from './types'
+import type { AskResponse, Source, UploadResult } from './types'
 
 const rawApiUrl = import.meta.env.VITE_API_URL?.trim()
 export const API_BASE_URL = (rawApiUrl || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
-export interface SseEvent {
-  event: string
-  data: unknown
-}
-
-export interface StreamAnswerParams {
+export interface AskQuestionParams {
   question: string
   doc_id: string | null
   top_k: number
+  thread_id: string
   signal?: AbortSignal
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+function isSource(value: unknown): value is Source {
+  return (
+    isRecord(value) &&
+    typeof value.filename === 'string' &&
+    (typeof value.page === 'number' || value.page === null) &&
+    typeof value.snippet === 'string'
+  )
+}
+
+function formatFastApiDetail(detail: unknown): string | null {
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail
+  }
+
+  // FastAPI 422 validation errors return an array of objects with `msg`.
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (isRecord(item) && typeof item.msg === 'string') return item.msg
+        return null
+      })
+      .filter((msg): msg is string => Boolean(msg))
+
+    if (messages.length > 0) {
+      return messages.join('; ')
+    }
+  }
+
+  return null
 }
 
 async function readErrorDetail(response: Response): Promise<string> {
@@ -26,11 +54,12 @@ async function readErrorDetail(response: Response): Promise<string> {
   if (contentType.includes('application/json')) {
     try {
       const body: unknown = await response.json()
-      if (isRecord(body) && typeof body.detail === 'string' && body.detail.trim()) {
-        return body.detail
-      }
-      if (isRecord(body) && typeof body.error === 'string' && body.error.trim()) {
-        return body.error
+      if (isRecord(body)) {
+        const detail = formatFastApiDetail(body.detail)
+        if (detail) return detail
+        if (typeof body.error === 'string' && body.error.trim()) {
+          return body.error
+        }
       }
     } catch {
       return fallback
@@ -43,79 +72,6 @@ async function readErrorDetail(response: Response): Promise<string> {
     return text || fallback
   } catch {
     return fallback
-  }
-}
-
-function parseSseBlock(block: string): SseEvent | null {
-  let event = 'message'
-  const dataLines: string[] = []
-
-  for (const line of block.split('\n')) {
-    if (!line || line.startsWith(':')) continue
-
-    const colonIndex = line.indexOf(':')
-    const field = colonIndex === -1 ? line : line.slice(0, colonIndex)
-    const rawValue = colonIndex === -1 ? '' : line.slice(colonIndex + 1)
-    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue
-
-    if (field === 'event') {
-      event = value.trim() || 'message'
-    } else if (field === 'data') {
-      dataLines.push(value)
-    }
-  }
-
-  if (dataLines.length === 0) return null
-
-  const joined = dataLines.join('\n')
-  let data: unknown = joined
-  try {
-    data = JSON.parse(joined) as unknown
-  } catch {
-    // Keep non-JSON payloads (e.g. plain text "done") as raw strings.
-  }
-
-  return { event, data }
-}
-
-export async function* parseSseStream(
-  body: ReadableStream<Uint8Array>,
-): AsyncGenerator<SseEvent, void, void> {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) {
-        buffer += decoder.decode()
-        break
-      }
-
-      buffer += decoder.decode(value, { stream: true })
-      // Normalize CRLF so chunked SSE boundaries always match "\n\n".
-      buffer = buffer.replace(/\r\n/g, '\n')
-
-      let separatorIndex = buffer.indexOf('\n\n')
-      while (separatorIndex !== -1) {
-        const block = buffer.slice(0, separatorIndex)
-        buffer = buffer.slice(separatorIndex + 2)
-
-        const parsed = parseSseBlock(block)
-        if (parsed) yield parsed
-
-        separatorIndex = buffer.indexOf('\n\n')
-      }
-    }
-
-    const trailing = buffer.replace(/\r\n/g, '\n').trim()
-    if (trailing) {
-      const parsed = parseSseBlock(trailing)
-      if (parsed) yield parsed
-    }
-  } finally {
-    reader.releaseLock()
   }
 }
 
@@ -154,19 +110,21 @@ export async function uploadDocument(
     doc_id: payload.doc_id,
     filename: payload.filename,
     chunks: payload.chunks,
+    status: typeof payload.status === 'string' ? payload.status : undefined,
   }
 }
 
-export async function* streamAnswer(
-  params: StreamAnswerParams,
-): AsyncGenerator<SseEvent, void, void> {
-  const response = await fetch(`${API_BASE_URL}/chat/ask/stream`, {
+export async function askQuestion(
+  params: AskQuestionParams,
+): Promise<AskResponse> {
+  const response = await fetch(`${API_BASE_URL}/chat/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       question: params.question,
       doc_id: params.doc_id,
-      top_k: params.top_k,
+      top_k: Math.min(10, Math.max(1, Math.trunc(params.top_k))),
+      thread_id: params.thread_id,
     }),
     signal: params.signal,
   })
@@ -175,9 +133,18 @@ export async function* streamAnswer(
     throw new Error(await readErrorDetail(response))
   }
 
-  if (!response.body) {
-    throw new Error('Server returned an empty response body.')
+  const payload: unknown = await response.json()
+  if (
+    !isRecord(payload) ||
+    typeof payload.answer !== 'string' ||
+    !Array.isArray(payload.sources) ||
+    !payload.sources.every(isSource)
+  ) {
+    throw new Error('Unexpected response from server while asking question.')
   }
 
-  yield* parseSseStream(response.body)
+  return {
+    answer: payload.answer,
+    sources: payload.sources,
+  }
 }

@@ -8,6 +8,12 @@ export interface UploadResult {
   doc_id: string
   filename: string
   chunks: number
+  status?: string
+}
+
+export interface AskResponse {
+  answer: string
+  sources: Source[]
 }
 
 export interface ChatMessage {
